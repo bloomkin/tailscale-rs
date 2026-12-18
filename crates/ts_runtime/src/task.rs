@@ -1,8 +1,8 @@
-use core::{marker::PhantomData, panic::AssertUnwindSafe, pin::Pin};
+use core::{marker::PhantomData, ops::ControlFlow, panic::AssertUnwindSafe, pin::Pin};
 
 use futures::FutureExt;
 use kameo::{
-    actor::{ActorRef, WeakActorRef},
+    actor::{ActorId, ActorRef, WeakActorRef},
     error::{ActorStopReason, Infallible},
     message::{Context, Message},
 };
@@ -105,6 +105,23 @@ where
         ))
     }
 
+    // Kameo normally keeps linked actors alive after graceful shutdown. A Task
+    // owns a strong reference to itself, so it must stop with its parent.
+    async fn on_link_died(
+        &mut self,
+        _: WeakActorRef<Self>,
+        id: ActorId,
+        reason: ActorStopReason,
+    ) -> Result<ControlFlow<ActorStopReason>, Self::Error> {
+        Ok(ControlFlow::Break(match reason {
+            ActorStopReason::Normal | ActorStopReason::SupervisorRestart => ActorStopReason::Normal,
+            reason => ActorStopReason::LinkDied {
+                id,
+                reason: Box::new(reason),
+            },
+        }))
+    }
+
     // In case there's a condition where the actor is retained in memory for a while after it's
     // stopped, explicitly trigger abort here rather than waiting for the actor to be dropped.
     //
@@ -116,20 +133,13 @@ where
     ) -> Result<(), Self::Error> {
         tracing::trace!(?slf, ?reason, "task stopping");
 
-        // Unwrap is safe: on_stop is called exactly once and the option is always populated by
-        // actor construction.
-        //
-        // This ensures that the task is aborted at the end of this scope if it's not already
-        // finished (checked in the next block).
+        // Wait for the worker to release its resources before reporting shutdown.
         let handle = self.0.take().unwrap();
-
-        if handle.is_finished()
-            && let Err(e) = handle.detach().await
+        handle.abort();
+        if let Err(e) = handle.await
+            && let Ok(panic) = e.try_into_panic()
         {
-            // The task was never canceled because it was still in the abort handle (the
-            // only way this particular task would be canceled), so the error must be due to
-            // a panic. Rethrow it here to make it appear as this actor's panic to kameo.
-            std::panic::resume_unwind(e.into_panic())
+            std::panic::resume_unwind(panic);
         }
 
         Ok(())
@@ -184,6 +194,21 @@ mod test {
 
         assert!(rx.is_closed());
         assert!(rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn graceful_parent_shutdown_stops_linked_worker() {
+        let parent = Task::spawn(std::future::pending());
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let worker = Task::spawn_link(&parent, async move {
+            let _ = rx.await;
+        })
+        .await;
+        parent.stop_gracefully().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), worker.wait_for_shutdown())
+            .await
+            .unwrap();
+        assert!(tx.is_closed());
     }
 
     #[tokio::test]

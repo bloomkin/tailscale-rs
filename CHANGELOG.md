@@ -4,7 +4,8 @@ Record breaking or significant changes here. All dates are UTC.
 
 ## Unreleased - January 2027
 
-Put changes for the upcoming release here!
+- Fixed (ts_runtime, ts_derp): stop linked workers on graceful shutdown and handle
+  cancelled tasks and unreachable relays without panicking.
 
 ## [0.8.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.8.1) - 2026-12-22
 
