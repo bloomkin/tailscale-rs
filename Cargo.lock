@@ -5820,6 +5820,7 @@ dependencies = [
  "bytes",
  "etherparse",
  "itertools 0.15.0",
+ "lru",
  "tokio",
  "tracing",
  "ts_bart",

@@ -4,6 +4,8 @@ Record breaking or significant changes here. All dates are UTC.
 
 ## Unreleased - January 2027
 
+- Fixed (ts_dataplane): recognize TCP, UDP and ICMP echo replies when a tailnet
+  permits connections in only one direction. New inbound connections still require ACL access.
 - Fixed (ts_runtime, ts_derp): stop linked workers on graceful shutdown and handle
   cancelled tasks and unreachable relays without panicking.
 - Added (Rust API): `Device::peers` and `Device::watch_peers` for snapshots and

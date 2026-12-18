@@ -10,7 +10,6 @@ use std::{
 
 use ts_bart::RoutingTable;
 use ts_packet::PacketMut;
-use ts_packetfilter::{FilterExt, IpProto};
 use ts_time::{Handle, Scheduler, TimeRange};
 use ts_transport::PeerId;
 use ts_tunnel::{Endpoint, NodeKeyPair};
@@ -18,6 +17,7 @@ use ts_tunnel::{Endpoint, NodeKeyPair};
 pub mod async_tokio;
 pub mod overlay_router;
 mod packet_ident;
+mod replies;
 pub mod underlay_router;
 
 pub use packet_ident::{PacketIdent, PacketType};
@@ -52,6 +52,8 @@ pub struct DataPlane {
     /// The packet filter.
     pub packet_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>,
 
+    replies: replies::Replies,
+
     /// Per-peer timestamps of last outgoing data packets.
     ///
     /// Used to determine whether we should be running path discovery for this peer.
@@ -78,6 +80,7 @@ impl DataPlane {
             or_in: Default::default(),
             events: Default::default(),
             packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
+            replies: Default::default(),
             active_peers: Default::default(),
             wg_next: None,
             peer_gc_next: None,
@@ -124,6 +127,9 @@ impl DataPlane {
             .into_iter()
             .map(|(id, mut packets)| {
                 self.active_peers.insert(id, now);
+                for packet in &packets {
+                    self.replies.outbound(id, packet.as_ref(), now);
+                }
                 Self::pad_packets(&mut packets);
                 (ts_tunnel::PeerId(id.0), packets)
             })
@@ -169,6 +175,7 @@ impl DataPlane {
         let ts_tunnel::RecvResult { to_local, to_peers } =
             self.wireguard.recv(Instant::now(), wireguard);
 
+        let now = Instant::now();
         let to_local = to_local
             .into_iter()
             .filter_map(
@@ -201,67 +208,18 @@ impl DataPlane {
                         false
                     };
                     tracing::trace!(?src, verdict);
+                    // Only consult reply state after authenticating the peer and source.
                     verdict
+                        && self.replies.inbound(
+                            PeerId(peer_id.0),
+                            packet.as_ref(),
+                            now,
+                            self.packet_filter.as_ref(),
+                        )
                 });
 
                 packets
-            })
-            .map(|mut v| {
-                let _span =
-                    tracing::trace_span!("packet_filter_inbound", n_packet = v.len()).entered();
-
-                v.retain(|pkt| {
-                    let Ok(pkt) = etherparse::SlicedPacket::from_ip(pkt.as_ref()) else {
-                        tracing::trace!("does not look like ip packet");
-                        return false;
-                    };
-
-                    let (proto, src, dst) = match pkt.net {
-                        Some(etherparse::NetSlice::Ipv4(ipv4)) => (
-                            IpProto::new(ipv4.payload().ip_number.0 as _),
-                            ipv4.header().source_addr().into(),
-                            ipv4.header().destination_addr().into(),
-                        ),
-                        Some(etherparse::NetSlice::Ipv6(ipv6)) => (
-                            IpProto::new(ipv6.payload().ip_number.0 as _),
-                            ipv6.header().source_addr().into(),
-                            ipv6.header().destination_addr().into(),
-                        ),
-                        _ => {
-                            unreachable!("unexpected packet kind");
-                        }
-                    };
-
-                    let (_src_port, dst_port) = match pkt.transport {
-                        Some(etherparse::TransportSlice::Udp(udp)) => {
-                            (udp.source_port(), udp.destination_port())
-                        }
-                        Some(etherparse::TransportSlice::Tcp(tcp)) => {
-                            (tcp.source_port(), tcp.destination_port())
-                        }
-                        _ => (0, 0),
-                    };
-
-                    let info = ts_packetfilter::PacketInfo {
-                        ip_proto: proto,
-                        port: dst_port,
-                        src,
-                        dst,
-                    };
-
-                    // TODO(npry): wire in nodecaps
-                    let caps = [];
-                    let verdict = self.packet_filter.can_access(&info, caps);
-
-                    tracing::trace!(?info, ?caps, verdict);
-
-                    verdict
-                });
-
-                v
             });
-
-        let now = Instant::now();
 
         let to_peers = to_peers
             .into_iter()
