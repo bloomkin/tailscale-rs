@@ -4,6 +4,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 ## Unreleased - January 2027
 
+- Added (Rust API): `NodeInfo` exposes the reported OS, OS version, Linux distribution,
+  device model, container status and desktop detection.
+
 - Fixed (ts_dataplane): recognize TCP, UDP and ICMP echo replies when a tailnet
   permits connections in only one direction. New inbound connections still require ACL access.
 - Fixed (ts_runtime, ts_derp): stop linked workers on graceful shutdown and handle

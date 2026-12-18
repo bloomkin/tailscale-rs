@@ -149,6 +149,19 @@ pub struct Node {
     /// The node's hostname.
     pub hostname: String,
 
+    /// Host operating system, or empty if unknown.
+    pub os: String,
+    /// OS version reported by the host, or empty if unknown.
+    pub os_version: String,
+    /// Linux distribution, or empty if unknown.
+    pub distro: String,
+    /// Device model reported by the host, or empty if unknown.
+    pub device_model: String,
+    /// Whether the host detected a container.
+    pub container: Option<bool>,
+    /// Whether the host detected a Linux desktop environment.
+    pub desktop: Option<bool>,
+
     /// The node's capability version.
     pub capability_version: CapabilityVersion,
 
@@ -334,6 +347,12 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             id: value.id,
             stable_id: StableId(value.stable_id.0.to_string()),
             hostname: hostname.to_owned(),
+            os: value.host_info.os.to_owned(),
+            os_version: value.host_info.os_version.to_owned(),
+            distro: value.host_info.distro.to_owned(),
+            device_model: value.host_info.device_model.to_owned(),
+            container: value.host_info.container,
+            desktop: value.host_info.desktop,
 
             capability_version: value.cap,
 

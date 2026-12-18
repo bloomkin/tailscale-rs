@@ -1,9 +1,9 @@
 use core::{convert::Infallible, fmt, str::FromStr};
 
-use serde::{Deserialize, Serialize};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 /// Represents the type of runtime environment that this Tailscale node is running in/on.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, DeserializeFromStr, SerializeDisplay)]
 pub enum EnvType {
     /// Unknown environment.
     #[default]

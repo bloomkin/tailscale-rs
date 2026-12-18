@@ -120,7 +120,7 @@ pub struct Node<'a> {
     /// A summary of the host that a Tailscale node is running on. Includes information about the
     /// version of Tailscale running on the host, the operating system, running services, and
     /// various diagnostic/logging and configuration values.
-    #[serde(borrow)]
+    #[serde(borrow, rename = "Hostinfo")]
     pub host_info: HostInfo<'a>,
     /// The date/time this Tailscale node was created (added to the Tailnet for the first time).
     pub created: Timestamp,

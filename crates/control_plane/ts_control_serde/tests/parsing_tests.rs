@@ -16,7 +16,7 @@ fn test_node_parse() {
     const TEST_NODE: &str = include_str!("data/node.json");
 
     let node = serde_json::from_str::<Node>(TEST_NODE).expect("could not parse Node");
-    println!("{node:#?}");
+    assert_eq!(node.host_info.os, "linux");
 }
 
 /// Validates that a `DerpMap` with "omitDefaultRegions" set is properly parsed.

@@ -25,6 +25,7 @@ pub struct HostInfo<'a> {
     /// Logtail ID of the Tailscale backend (daemon) instance.
     pub backend_log_id: &'a str,
     /// A string indicating the operating system running on the Tailscale host.
+    #[serde(rename = "OS")]
     pub os: &'a str,
     /// The version of the operating system, if available. The format is highly OS, version, and
     /// Tailscale version-specific.
@@ -36,6 +37,7 @@ pub struct HostInfo<'a> {
     /// - Linux (before Tailscale 1.32): "Debian 10.4; kernel=5.10.0-17-amd64; container; env=kn"
     /// - Linux (Tailscale 1.32+): "5.10.0-17-amd64" (kernel version only)
     /// - Windows: "10.0.19044.1889"
+    #[serde(rename = "OSVersion")]
     pub os_version: &'a str,
 
     /// Indicates whether this Tailscale node is running inside a container. Detection is best-

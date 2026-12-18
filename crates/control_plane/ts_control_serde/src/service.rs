@@ -19,6 +19,9 @@ pub enum ServiceProto {
     /// other nodes in the Tailnet.
     #[serde(rename = "peerapi-dns-proxy")]
     PeerApiDnsProxy,
+    /// An unrecognized service protocol.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Represents a service running on a Tailscale node.
@@ -34,6 +37,6 @@ pub struct Service<'a> {
     pub port: u16,
     /// Free-form textual description of the running service. Typically this is the name of the
     /// running service process.
-    #[serde(borrow)]
+    #[serde(borrow, default)]
     pub description: &'a str,
 }
