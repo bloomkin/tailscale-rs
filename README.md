@@ -62,6 +62,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
+## Peer discovery
+
+Use `device.peers().await?` for a snapshot of the other devices visible on this
+tailnet. To follow changes, subscribe once and read the initial value before waiting
+for updates. Intermediate changes can be coalesced.
+
+```rust
+let mut peers = device.watch_peers().await?;
+loop {
+    let snapshot = peers.borrow_and_update().clone();
+    for peer in snapshot.iter() {
+        println!("{}", peer.hostname);
+    }
+    if peers.changed().await.is_err() {
+        break;
+    }
+}
+```
+
 ## Caveats
 
 This software is still a work-in-progress! We are providing it in the open at this stage out of a belief in open-source
@@ -111,6 +130,7 @@ best way to see the latest updates.
 These are features that we currently implement:
 
 - Basics
+    - List and watch peers or look them up by name and IP address
     - Create TCP and UDP sockets on the tailnet
     - Communicate with peers via public DERP relays
     - Communicate with peers via direct connections in many cases
@@ -127,7 +147,6 @@ timeline or completion:
 - Post-quantum cryptography equivalent to/interoperable with `tailscaled`/`tsnet`
 - DNS forwarding
 - Integrations with more HTTP client/server libraries
-- Peer lookups (addressing peers by hostname)
 - Port mapping
 
 ### Unsupported

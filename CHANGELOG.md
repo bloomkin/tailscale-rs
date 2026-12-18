@@ -6,6 +6,8 @@ Record breaking or significant changes here. All dates are UTC.
 
 - Fixed (ts_runtime, ts_derp): stop linked workers on graceful shutdown and handle
   cancelled tasks and unreachable relays without panicking.
+- Added (Rust API): `Device::peers` and `Device::watch_peers` for snapshots and
+  subscriptions scoped to a single device.
 
 ## [0.8.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.8.1) - 2026-12-22
 

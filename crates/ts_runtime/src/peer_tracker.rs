@@ -14,6 +14,7 @@ use kameo::{
     message::{Context, Message},
     reply::ReplySender,
 };
+use tokio::sync::watch;
 use ts_bart::RoutingTable;
 use ts_control::Node;
 use ts_transport::PeerId;
@@ -23,6 +24,7 @@ use crate::{Error, env::Env, kv};
 /// Actor that tracks peer delta updates and emits new states.
 pub struct PeerTracker {
     seen_state_update: bool,
+    snapshots: Option<watch::Sender<Arc<[Node]>>>,
     pending_requests: Vec<Pending>,
     env: Env,
 }
@@ -30,6 +32,38 @@ pub struct PeerTracker {
 pub(crate) const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("peer tracker");
 
 impl PeerTracker {
+    fn snapshot(&self) -> Vec<Node> {
+        let txn = self.env.kv_store().begin_ro_transaction(KV_OWNER);
+        let mut peers: Vec<_> = txn
+            .Peers
+            .values()
+            .filter(|node| node.node_key != self.env.keys.node_keys.public)
+            .collect();
+        peers.sort_unstable_by_key(|peer| &peer.stable_id);
+        peers.into_iter().cloned().collect()
+    }
+
+    fn subscribe_peers(&mut self) -> PeerSubscription {
+        if let Some(tx) = &self.snapshots {
+            return PeerSubscription(tx.subscribe());
+        }
+        let (tx, rx) = watch::channel(self.snapshot().into());
+        self.snapshots = Some(tx);
+        PeerSubscription(rx)
+    }
+
+    fn publish_snapshot(&mut self) {
+        let Some(tx) = &self.snapshots else { return };
+        if tx.is_closed() {
+            self.snapshots = None;
+            return;
+        }
+        let peers = self.snapshot();
+        if tx.borrow().as_ref() != peers {
+            tx.send_replace(peers.into());
+        }
+    }
+
     fn peer_by_name_opt(&self, name: &str) -> Option<Node> {
         let name = name.trim_end_matches('.');
         let txn = self.env.kv_store().begin_ro_transaction(KV_OWNER);
@@ -72,12 +106,19 @@ impl kameo::Actor for PeerTracker {
         Ok(Self {
             pending_requests: Default::default(),
             seen_state_update: false,
+            snapshots: None,
             env,
         })
     }
 }
 
+/// Subscription to the latest visible peers.
+#[derive(kameo::Reply)]
+pub struct PeerSubscription(pub watch::Receiver<Arc<[Node]>>);
+
 enum Pending {
+    Peers(ReplySender<Vec<Node>>),
+    WatchPeers(ReplySender<PeerSubscription>),
     PeerByName(PeerByName, ReplySender<Option<Node>>),
     AcceptedRoute(PeerByAcceptedRoute, ReplySender<Vec<Node>>),
     TailnetIp(PeerByTailnetIp, ReplySender<Option<Node>>),
@@ -96,9 +137,41 @@ mod msg_impl {
 
     #[kameo::messages]
     impl PeerTracker {
+        /// Return the current peer list after initial sync.
+        #[message(ctx)]
+        pub fn peers(
+            &mut self,
+            ctx: &mut Context<Self, DelegatedReply<Vec<Node>>>,
+        ) -> DelegatedReply<Vec<Node>> {
+            if self.seen_state_update {
+                return ctx.reply(self.snapshot());
+            }
+            let (deleg, sender) = ctx.reply_sender();
+            if let Some(sender) = sender {
+                self.pending_requests.push(Pending::Peers(sender));
+            }
+            deleg
+        }
+
+        /// Subscribe to peer snapshots after initial sync.
+        #[message(ctx)]
+        pub fn watch_peers(
+            &mut self,
+            ctx: &mut Context<Self, DelegatedReply<PeerSubscription>>,
+        ) -> DelegatedReply<PeerSubscription> {
+            if self.seen_state_update {
+                return ctx.reply(self.subscribe_peers());
+            }
+            let (deleg, sender) = ctx.reply_sender();
+            if let Some(sender) = sender {
+                self.pending_requests.push(Pending::WatchPeers(sender));
+            }
+            deleg
+        }
+
         /// Lookup a peer by name.
         ///
-        /// Waits until we've received at least one peer update from control.
+        /// Waits for the initial network map from control.
         #[message(ctx)]
         pub async fn peer_by_name(
             &mut self,
@@ -202,6 +275,10 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
         let Some(peer_update) = &msg.peer_update else {
+            // Control can omit the peer list on an empty initial map.
+            if msg.node.is_some() {
+                self.service_pending_requests();
+            }
             return;
         };
 
@@ -295,6 +372,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
             }
         }
 
+        self.publish_snapshot();
         self.service_pending_requests();
 
         if let Err(e) = self
@@ -335,6 +413,8 @@ impl PeerTracker {
 
         for req in core::mem::take(&mut self.pending_requests) {
             match req {
+                Pending::Peers(reply) => reply.send(self.snapshot()),
+                Pending::WatchPeers(reply) => reply.send(self.subscribe_peers()),
                 Pending::PeerByName(PeerByName { name }, reply) => {
                     reply.send(self.peer_by_name_opt(&name));
                 }
@@ -346,5 +426,112 @@ impl PeerTracker {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kameo::actor::Spawn;
+    use ts_control::{
+        NodeStatus, NodeUpdate, PeerUpdate, StableNodeId, StateUpdate, TailnetAddress,
+    };
+    use ts_keys::NodeState;
+
+    use super::*;
+
+    fn node(id: i64) -> Node {
+        Node {
+            id,
+            stable_id: StableNodeId(id.to_string()),
+            hostname: format!("peer-{id}"),
+            capability_version: Default::default(),
+            status: NodeStatus::Unknown,
+            tailnet: None,
+            node_capabilities: Default::default(),
+            tags: vec![],
+            tailnet_address: TailnetAddress {
+                ipv4: format!("100.64.0.{id}/32").parse().unwrap(),
+                ipv6: format!("fd7a:115c:a1e0::{id}/128").parse().unwrap(),
+            },
+            node_key: ts_keys::NodeKeyPair::random().public,
+            node_key_expiry: None,
+            machine_key: None,
+            disco_key: None,
+            tailnet_lock_key_signature: None,
+            accepted_routes: vec![],
+            underlay_addresses: vec![],
+            derp_region: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_initial_map_and_deltas() {
+        let keys = NodeState::generate();
+        let mut local = node(1);
+        local.node_key = keys.node_keys.public;
+        let tracker = PeerTracker::spawn(Env::new(keys));
+        let map = |peer_update| {
+            Arc::new(StateUpdate {
+                node: Some(local.clone()),
+                peer_update,
+                derp: None,
+                ping: None,
+                packetfilter: None,
+                pop_browser_url: None,
+                dial_plan: None,
+            })
+        };
+
+        let (subscription, initial) = tokio::join!(
+            biased;
+            async { tracker.ask(WatchPeers).await },
+            async { tracker.ask(map(None)).await }
+        );
+        initial.unwrap();
+        let mut rx = subscription.unwrap().0;
+        assert!(rx.borrow_and_update().is_empty());
+
+        let a = node(2);
+        let b = node(3);
+        let full = map(Some(PeerUpdate::Full(vec![
+            b.clone(),
+            local.clone(),
+            a.clone(),
+        ])));
+        tracker.ask(full.clone()).await.unwrap();
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(&**rx.borrow_and_update(), &[a.clone(), b.clone()]);
+        tracker.ask(full).await.unwrap();
+        assert!(!rx.has_changed().unwrap());
+
+        tracker
+            .ask(map(Some(PeerUpdate::Delta {
+                patch: vec![NodeUpdate {
+                    id: a.id,
+                    status: NodeStatus::Online,
+                    ..Default::default()
+                }],
+                upsert: vec![],
+                remove: vec![b.id],
+            })))
+            .await
+            .unwrap();
+        assert!(rx.has_changed().unwrap());
+        let current = tracker.ask(Peers).await.unwrap();
+        assert_eq!(
+            current,
+            vec![Node {
+                status: NodeStatus::Online,
+                ..a
+            }]
+        );
+        assert_eq!(&**rx.borrow_and_update(), current);
+
+        tracker
+            .ask(map(Some(PeerUpdate::Full(vec![]))))
+            .await
+            .unwrap();
+        assert!(rx.has_changed().unwrap());
+        assert!(rx.borrow_and_update().is_empty());
     }
 }

@@ -183,6 +183,8 @@ forward!(
 );
 forward!(
     PeerTracker,
+    peer_tracker::Peers,
+    peer_tracker::WatchPeers,
     peer_tracker::PeerByName,
     peer_tracker::PeerByTailnetIp,
     peer_tracker::PeerByAcceptedRoute

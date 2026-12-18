@@ -143,6 +143,7 @@ use ts_runtime::{Spawn, control_runner::AuthResponse};
 pub mod axum;
 pub mod config;
 mod error;
+mod peers;
 #[cfg(feature = "ssh")]
 pub mod ssh;
 
