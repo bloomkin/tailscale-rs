@@ -180,8 +180,31 @@ pub mod ssh;
 #[derive(Clone)]
 pub struct Device {
     runtime: ts_runtime::ActorRef<ts_runtime::Runtime>,
-    channel: Channel,
+    channel: Option<Channel>,
     shutting_down: Arc<AtomicBool>,
+}
+
+/// A device's Layer 3 endpoint. Datagrams start with an IPv4 or IPv6 header.
+pub struct PacketIo(ts_runtime::PacketIo);
+
+impl PacketIo {
+    /// Maximum outgoing datagram size including the IP header.
+    pub const MTU: usize = ts_runtime::PacketIo::MTU;
+
+    /// Queue a datagram for routing, waiting for space if necessary. This does
+    /// not guarantee delivery. Supply complete headers and checksums.
+    ///
+    /// Returns [std::io::ErrorKind::InvalidInput] for invalid framing or packets
+    /// larger than [Self::MTU], and [std::io::ErrorKind::BrokenPipe] on closure.
+    pub async fn send(&self, packet: &[u8]) -> std::io::Result<()> {
+        self.0.send(packet).await
+    }
+
+    /// Receive a datagram, or None after shutdown once buffered packets drain.
+    /// New datagrams are dropped when the receive queue is full.
+    pub async fn recv(&self) -> Option<Vec<u8>> {
+        self.0.recv().await
+    }
 }
 
 /// Whether this node is authorized to join the tailnet.
@@ -229,12 +252,37 @@ impl Device {
     /// # Ok(()) }
     /// ```
     pub async fn new(config: &Config, auth_key: Option<String>) -> Result<Self, Error> {
+        Self::start(config, auth_key, None).await
+    }
+
+    /// Start a device with a caller-provided IP stack. Authentication and routing
+    /// work as in [Self::new]. Socket methods return [Error::SocketsUnavailable].
+    /// Keep the device alive while using the returned [PacketIo].
+    pub async fn new_with_packet_io(
+        config: &Config,
+        auth_key: Option<String>,
+    ) -> Result<(Self, PacketIo), Error> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let device = Self::start(config, auth_key, Some(tx)).await?;
+        let packets = rx
+            .await
+            .map_err(|_| Error::Internal(InternalErrorKind::Actor))?;
+        Ok((device, PacketIo(packets)))
+    }
+
+    async fn start(
+        config: &Config,
+        auth_key: Option<String>,
+        packet_io: Option<tokio::sync::oneshot::Sender<ts_runtime::PacketIo>>,
+    ) -> Result<Self, Error> {
         tracing::warn!(
             "tailscale-rs is early software in active development, expect more bugs and missing features than usual."
         );
 
         let keys = (&config.key_state).into();
+        let use_netstack = packet_io.is_none();
         let rt = ts_runtime::Runtime::spawn(ts_runtime::Config {
+            packet_io,
             control_config: config.into(),
             auth_key,
             keys,
@@ -244,10 +292,15 @@ impl Device {
             .await
             .map_err(ts_runtime::Error::from)?;
 
-        let (channel,) = rt
-            .ask(ts_runtime::GetChannel)
-            .await
-            .map_err(ts_runtime::Error::from)?;
+        let channel = if use_netstack {
+            let (channel,) = rt
+                .ask(ts_runtime::GetChannel)
+                .await
+                .map_err(ts_runtime::Error::from)?;
+            Some(channel)
+        } else {
+            None
+        };
 
         Ok(Self {
             runtime: rt,
@@ -310,6 +363,7 @@ impl Device {
 
     /// Connect to a TCP socket at the remote address.
     pub async fn tcp_connect(&self, remote: SocketAddr) -> Result<netstack::TcpStream, Error> {
+        let channel = self.channel()?;
         let ip: IpAddr = match remote.is_ipv4() {
             true => self.ipv4_addr().await?.into(),
             false => self.ipv6_addr().await?.into(),
@@ -318,7 +372,7 @@ impl Device {
         // TODO(npry): collision checking
         let ephemeral_port = rand::random_range(49152..=u16::MAX);
 
-        self.channel()?
+        channel
             .tcp_connect((ip, ephemeral_port).into(), remote)
             .await
             .map_err(Into::into)
@@ -405,7 +459,7 @@ impl Device {
     /// Get the netstack channel, or [`Error::DeviceShutdown`] if this device has been shut down.
     fn channel(&self) -> Result<&Channel, Error> {
         self.check_shutdown()?;
-        Ok(&self.channel)
+        self.channel.as_ref().ok_or(Error::SocketsUnavailable)
     }
 
     /// Prefer using [`Device::runtime`] and [`Device::channel`] to calling this directly.

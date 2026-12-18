@@ -3,13 +3,13 @@ use std::{
     sync::Arc,
 };
 
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use kameo::{
     actor::{ActorRef, Spawn},
     message::{Context, Message, StreamMessage},
 };
 use ts_dataplane::async_tokio::{
-    ActivePeers, DiscoBatch, FromOverlay, FromUnderlay, Rx, StunBatch, ToOverlay, ToUnderlay, Tx,
+    ActivePeers, DiscoBatch, FromUnderlay, PacketIo, Rx, StunBatch, ToUnderlay, Tx,
 };
 use ts_disco_protocol::{Packet, Plaintext};
 use ts_packet::PacketMut;
@@ -29,15 +29,14 @@ const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("dataplane");
 
 pub struct DataplaneActor {
     dataplane: Arc<ts_dataplane::async_tokio::DataPlane>,
+    worker: ActorRef<crate::task::ErasedTask>,
     env: Env,
 }
 
 #[kameo::messages]
 impl DataplaneActor {
     #[message]
-    pub async fn new_overlay_transport(
-        &self,
-    ) -> (OverlayTransportId, Tx<FromOverlay>, Rx<ToOverlay>) {
+    pub async fn new_overlay_transport(&self) -> (OverlayTransportId, PacketIo) {
         self.dataplane.new_overlay_transport().await
     }
 
@@ -131,15 +130,33 @@ impl kameo::Actor for DataplaneActor {
 
         let task_dataplane = dataplane.clone();
 
-        Task::spawn_link(&slf, async move {
-            task_dataplane.run().await;
-        })
+        let worker = Task::spawn_link(
+            &slf,
+            async move {
+                task_dataplane.run().await;
+            }
+            .boxed(),
+        )
         .await;
 
         tracing::trace!("dataplane running");
         env.register(None, &slf).await?;
 
-        Ok(Self { dataplane, env })
+        Ok(Self {
+            dataplane,
+            worker,
+            env,
+        })
+    }
+
+    async fn on_stop(
+        &mut self,
+        _: kameo::actor::WeakActorRef<Self>,
+        _: kameo::error::ActorStopReason,
+    ) -> Result<(), Self::Error> {
+        self.worker.kill();
+        self.worker.wait_for_shutdown().await;
+        Ok(())
     }
 }
 

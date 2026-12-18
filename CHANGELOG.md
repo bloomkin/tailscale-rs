@@ -8,6 +8,11 @@ Record breaking or significant changes here. All dates are UTC.
   cancelled tasks and unreachable relays without panicking.
 - Added (Rust API): `Device::peers` and `Device::watch_peers` for snapshots and
   subscriptions scoped to a single device.
+- Added (Rust API): `Device::new_with_packet_io` for sending and receiving raw IP
+  datagrams in place of the built-in socket stack.
+- **Breaking** (ts_runtime, ts_dataplane): `Config` now takes an optional packet
+  endpoint sender and no longer implements `Clone`. Overlay transports now return
+  a bounded `PacketIo` endpoint instead of separate batch channels.
 
 ## [0.8.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.8.1) - 2026-12-22
 

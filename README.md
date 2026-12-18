@@ -52,7 +52,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     ).await?;
 
     // Bind a UDP socket on our tailnet IP, port 1234
-    let sock = dev.udp_bind((dev.ipv4().await?, 1234).into()).await?;
+    let sock = dev.udp_bind((dev.ipv4_addr().await?, 1234).into()).await?;
 
     // Send a packet containing "ping" to 100.64.0.1:5678 once per second
     loop {
@@ -80,6 +80,21 @@ loop {
     }
 }
 ```
+
+## Raw IP packets
+
+For a tunnel interface or an external IP stack, open a device in packet mode.
+Authenticate it as usual and keep the device alive while forwarding packets.
+
+```rust
+let (device, packets) = Device::new_with_packet_io(&config, auth_key).await?;
+```
+
+Use `packets.send(&datagram).await?` for outbound traffic and
+`packets.recv().await` for inbound traffic. Each datagram starts with an IPv4
+or IPv6 header. Supply checksums and limit outgoing datagrams to `PacketIo::MTU`
+bytes. Sending waits for queue space. A full inbound queue drops new packets.
+This mode replaces the built-in TCP and UDP stack for this device.
 
 ## Caveats
 

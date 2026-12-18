@@ -23,10 +23,11 @@ use crate::{InboundResult, OutboundResult, underlay_router};
 // the packet type here (to/from overlay/underlay) and use separate helper types to make the channel
 // directions easier to name.
 
-/// Packet batches sent to an overlay.
-pub type ToOverlay = Vec<PacketMut>;
-/// Packet batches received from an overlay.
-pub type FromOverlay = (OverlayTransportId, Vec<PacketMut>);
+mod packet_io;
+pub use packet_io::PacketIo;
+
+// Limit each local queue to 256 datagrams (320 KiB at the tailnet MTU).
+const OVERLAY_CAPACITY: usize = 256;
 
 /// Packet batches sent to an underlay.
 pub type ToUnderlay = (DynEndpoint, Vec<PacketMut>);
@@ -58,7 +59,7 @@ pub struct DataPlane {
     // These are the senders handed out in new_*_transport, just held here so we can clone them, we
     // never send to them.
     underlay_down: Tx<FromUnderlay>,
-    overlay_up: Tx<FromOverlay>,
+    overlay_up: mpsc::Sender<PacketMut>,
 
     next_underlay_transport: AtomicU32,
     next_overlay_transport: AtomicU32,
@@ -69,7 +70,7 @@ struct CoreState {
     sync: crate::DataPlane,
 
     /// Queues to write packets to overlay transports.
-    overlay_transports: HashMap<OverlayTransportId, Tx<ToOverlay>>,
+    overlay_transports: HashMap<OverlayTransportId, mpsc::Sender<PacketMut>>,
     /// Queues to write packets to underlay transports.
     underlay_transports: HashMap<UnderlayTransportId, Tx<ToUnderlay>>,
 
@@ -85,7 +86,7 @@ struct CoreState {
 /// State that must be held during async polling.
 struct PollState {
     /// Queue for packets entering the data plane ("coming down") from overlay transports.
-    from_overlay: Rx<FromOverlay>,
+    from_overlay: mpsc::Receiver<PacketMut>,
     /// Queue for packets entering the data plane ("coming up") from underlay transports.
     from_underlay: Rx<FromUnderlay>,
 }
@@ -107,7 +108,7 @@ impl DataPlane {
         Rx<StunBatch>,
         watch::Receiver<ActivePeers>,
     ) {
-        let (overlay_up, overlay_down) = mpsc::unbounded_channel();
+        let (overlay_up, overlay_down) = mpsc::channel(OVERLAY_CAPACITY);
         let (underlay_down, underlay_up) = mpsc::unbounded_channel();
 
         let (disco_tx, disco_rx) = mpsc::unbounded_channel();
@@ -168,18 +169,13 @@ impl DataPlane {
     }
 
     /// Allocate a new overlay transport.
-    ///
-    /// The channels handed back are for an overlay to send messages to the dataplane
-    /// (`FromOverlay`) and receive messages from the dataplane (`ToOverlay`).
-    pub async fn new_overlay_transport(
-        &self,
-    ) -> (OverlayTransportId, Tx<FromOverlay>, Rx<ToOverlay>) {
+    pub async fn new_overlay_transport(&self) -> (OverlayTransportId, PacketIo) {
         let id = self
             .next_overlay_transport
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .into();
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(OVERLAY_CAPACITY);
 
         {
             let mut rest = self.core_state.lock().await;
@@ -188,7 +184,7 @@ impl DataPlane {
 
         self.transports_changed.notify_waiters();
 
-        (id, self.overlay_up.clone(), rx)
+        (id, PacketIo::new(self.overlay_up.clone(), rx))
     }
 
     /// Send packets directly to an underlay transport by id.
@@ -220,7 +216,7 @@ impl DataPlane {
     #[tracing::instrument(skip_all)]
     pub async fn step(&self) {
         enum SelectResult {
-            OverlayDown(FromOverlay),
+            OverlayDown(PacketMut),
             UnderlayUp(FromUnderlay),
             TransportsChanged,
             Event,
@@ -252,11 +248,10 @@ impl DataPlane {
             } = &mut *poll_state;
 
             tokio::select! {
-                overlay_pkts = overlay_down.recv() => {
-                    let (overlay_id, overlay_pkts) = overlay_pkts.unwrap();
-                    tracing::trace!(n_overlay_pkts = overlay_pkts.len());
+                Some(packet) = overlay_down.recv() => {
+                    tracing::trace!(packet_len = packet.len());
 
-                    SelectResult::OverlayDown((overlay_id, overlay_pkts))
+                    SelectResult::OverlayDown(packet)
                 }
 
                 underlay_pkts = underlay_up.recv() => {
@@ -289,9 +284,9 @@ impl DataPlane {
         let mut possible_gc = false;
 
         let (to_peers, to_local) = match select_result {
-            SelectResult::OverlayDown((_overlay_id, overlay_down)) => {
+            SelectResult::OverlayDown(packet) => {
                 let OutboundResult { to_peers, loopback } =
-                    core.sync.process_outbound(overlay_down);
+                    core.sync.process_outbound(vec![packet]);
 
                 (Some(to_peers), Some(loopback))
             }
@@ -355,7 +350,7 @@ impl DataPlane {
         }
 
         if let Some(to_local) = to_local {
-            write_to_overlay(&core, to_local).await;
+            write_to_overlay(&core, to_local);
         }
     }
 
@@ -370,11 +365,17 @@ impl DataPlane {
     }
 }
 
-async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId, Vec<PacketMut>>) {
+fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId, Vec<PacketMut>>) {
     for (id, packets) in packets {
         if let Some(queue) = slf.overlay_transports.get(&id) {
             tracing::trace!(overlay_id = ?id, n_packets = packets.len(), "overlay packets");
-            queue.send(packets).unwrap();
+            // Never wait on a stalled or disconnected reader while holding core_state.
+            for packet in packets {
+                if queue.try_send(packet).is_err() {
+                    tracing::trace!(overlay_id = ?id, "dropping packets: overlay full or closed");
+                    break;
+                }
+            }
         }
     }
 }

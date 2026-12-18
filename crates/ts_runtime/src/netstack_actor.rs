@@ -8,10 +8,7 @@ use netstack::{
     HasChannel,
     netcore::{Channel, NetstackControl},
 };
-use tokio::sync::Mutex;
-use ts_dataplane::async_tokio::{FromOverlay, Rx, ToOverlay, Tx};
-use ts_packet::PacketMut;
-use ts_transport::OverlayTransportId;
+use ts_dataplane::async_tokio::PacketIo;
 
 use crate::{Error, env::Env, task::Task};
 
@@ -20,17 +17,11 @@ pub struct NetstackActor {
 }
 
 impl kameo::Actor for NetstackActor {
-    type Args = (
-        Env,
-        netstack::netcore::Config,
-        OverlayTransportId,
-        Tx<FromOverlay>,
-        Arc<Mutex<Rx<ToOverlay>>>,
-    );
+    type Args = (Env, netstack::netcore::Config, Arc<PacketIo>);
     type Error = Error;
 
     async fn on_start(
-        (env, config, id, netstack_up, netstack_down): Self::Args,
+        (env, config, packets): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
@@ -49,9 +40,10 @@ impl kameo::Actor for NetstackActor {
         })
         .await;
 
+        let outbound = packets.clone();
         Task::spawn_link(&slf, async move {
             while let Some(buf) = netstack_down_rx.recv_async().await {
-                if netstack_up.send((id, vec![buf.to_vec().into()])).is_err() {
+                if outbound.send_packet(buf.as_ref().into()).await.is_err() {
                     break;
                 }
             }
@@ -61,16 +53,8 @@ impl kameo::Actor for NetstackActor {
         .await;
 
         Task::spawn_link(&slf, async move {
-            // NetstackActor is supervised, so the same netstack down channel may be handed to
-            // another actor instance if this one panics. We hold this mutex open indefinitely,
-            // relying on the Drop of this future to clean it up when the owning joinset drops.
-            let mut netstack_down = netstack_down.lock().await;
-
-            while let Some(bufs) = netstack_down.recv().await {
-                for buf in bufs {
-                    let buf: PacketMut = buf;
-                    netstack_down_tx.send_async(buf.as_ref()).await;
-                }
+            while let Some(packet) = packets.recv_packet().await {
+                netstack_down_tx.send_async(packet.as_ref()).await;
             }
 
             tracing::warn!("netstack uplink shut down!");

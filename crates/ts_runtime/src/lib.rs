@@ -5,7 +5,8 @@ extern crate ts_netstack_smoltcp as netstack;
 use std::sync::Arc;
 
 use kameo::message::Context;
-use tokio::sync::Mutex;
+use tokio::sync::oneshot;
+pub use ts_dataplane::async_tokio::PacketIo;
 
 use crate::{
     control_runner::ControlRunner, dataplane::DataplaneActor, env::RegForwarded,
@@ -46,8 +47,10 @@ pub struct Runtime {
 }
 
 /// Configuration for starting a [`Runtime`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Config {
+    /// Hand off the local overlay instead of starting the socket stack.
+    pub packet_io: Option<oneshot::Sender<PacketIo>>,
     /// The control configuration to use.
     pub control_config: ts_control::Config,
     /// The auth key to use to connect to the control server.
@@ -79,7 +82,7 @@ impl kameo::Actor for Runtime {
 
         DataplaneActor::supervise(&slf, env.clone()).spawn().await;
 
-        let (netstack_id, netstack_up, netstack_down) = env
+        let (netstack_id, packets) = env
             .ask::<DataplaneActor, _>(None, dataplane::NewOverlayTransport, true)
             .await?;
 
@@ -112,22 +115,26 @@ impl kameo::Actor for Runtime {
 
         PeerTracker::supervise(&slf, env.clone()).spawn().await;
 
-        NetstackActor::supervise(
-            &slf,
-            (
-                env.clone(),
-                netstack::netcore::Config {
-                    tcp_buffer_size: 64 * 1024,
-                    command_channel_capacity: Some(128),
-                    ..Default::default()
-                },
-                netstack_id,
-                netstack_up,
-                Arc::new(Mutex::new(netstack_down)),
-            ),
-        )
-        .spawn()
-        .await;
+        let use_netstack = config.packet_io.is_none();
+        if let Some(tx) = config.packet_io {
+            drop(tx.send(packets));
+        } else {
+            NetstackActor::supervise(
+                &slf,
+                (
+                    env.clone(),
+                    netstack::netcore::Config {
+                        mtu: PacketIo::MTU,
+                        tcp_buffer_size: 64 * 1024,
+                        command_channel_capacity: Some(128),
+                        ..Default::default()
+                    },
+                    Arc::new(packets),
+                ),
+            )
+            .spawn()
+            .await;
+        }
 
         control_runner::DialerActor::supervise(&slf, env.clone())
             .spawn()
@@ -146,7 +153,9 @@ impl kameo::Actor for Runtime {
 
         // Actors we forward messages for:
         env.wait::<ControlRunner>(None).await?;
-        env.wait::<NetstackActor>(None).await?;
+        if use_netstack {
+            env.wait::<NetstackActor>(None).await?;
+        }
         env.wait::<PeerTracker>(None).await?;
 
         Ok(Self { env })

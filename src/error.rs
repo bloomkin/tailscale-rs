@@ -5,6 +5,10 @@ use crate::netstack::Error as NetstackError;
 /// Errors that may occur while interacting with a device.
 #[derive(Debug, thiserror::Error, Clone, Copy, Eq, PartialEq)]
 pub enum Error {
+    /// Socket operations are unavailable when using [crate::PacketIo].
+    #[error("socket operations unavailable in packet mode")]
+    SocketsUnavailable,
+
     /// An operation timed-out.
     ///
     /// This error can often be handled by retrying.
