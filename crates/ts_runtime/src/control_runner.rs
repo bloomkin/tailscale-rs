@@ -472,12 +472,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
         }
 
         if let Some(derp_map) = &msg.derp {
-            let mut txn = self.params.env.kv_store().begin_transaction(KV_OWNER);
-            txn.DerpMap.clear();
-            for (id, region) in derp_map {
-                txn.DerpMap.insert(*id, region.clone());
-            }
-            txn.commit().unwrap();
+            update_derp_map(self.params.env.kv_store(), derp_map);
         }
 
         if let Err(e) = self.params.env.publish(msg).await {
@@ -500,6 +495,30 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             }
         }
     }
+}
+
+fn update_derp_map(store: &kv::KvStore, derp_map: &ts_control::DerpMap) {
+    // Reporting latency can cause control to send the same map again. Rewriting
+    // it would notify the latency measurer and start another round of probes.
+    if store.DerpMap.len() == derp_map.len()
+        && store.DerpMap.with_iter(KV_OWNER, |regions| {
+            for (id, region) in regions {
+                if derp_map.get(id) != Some(region) {
+                    return false;
+                }
+            }
+            true
+        })
+    {
+        return;
+    }
+
+    let mut txn = store.begin_transaction(KV_OWNER);
+    txn.DerpMap.clear();
+    for (id, region) in derp_map {
+        txn.DerpMap.insert(*id, region.clone());
+    }
+    txn.commit().unwrap();
 }
 
 impl Message<direct::NewEndpoints> for ControlRunner {
@@ -572,5 +591,58 @@ impl DialerActor {
     #[message]
     fn update_dial_plan(&mut self, dial_plan: DialPlan) -> bool {
         self.dialer.update_dial_plan(&dial_plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ts_kv_store::{GeneratedStore, Notifications, Notifier};
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct MapUpdates(AtomicUsize);
+
+    impl Notifier for MapUpdates {
+        type Notification = kv::Notification;
+
+        fn notify(&self, _: Notifications<Self::Notification>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn repeated_derp_maps_do_not_trigger_latency_checks() {
+        let updates = Arc::new(MapUpdates::default());
+        let notifier: Arc<dyn Notifier<Notification = kv::Notification>> = updates.clone();
+        let store = kv::KvStore::from_notifier(Arc::downgrade(&notifier));
+        let subscriber = store.register_subscriber(derp_latency::KV_OWNER);
+        store.DerpMap.subscribe(subscriber).unwrap();
+
+        let id = ts_derp::RegionId(1.try_into().unwrap());
+        let mut map = ts_control::DerpMap::from([(
+            id,
+            ts_control::DerpRegion {
+                info: ts_derp::RegionInfo {
+                    name: "London".into(),
+                    code: "lhr".into(),
+                    no_measure_no_home: false,
+                },
+                servers: vec![],
+            },
+        )]);
+        update_derp_map(&store, &map);
+        update_derp_map(&store, &map);
+        assert_eq!(updates.0.load(Ordering::Relaxed), 1);
+
+        map.get_mut(&id).unwrap().info.no_measure_no_home = true;
+        update_derp_map(&store, &map);
+        assert_eq!(updates.0.load(Ordering::Relaxed), 2);
+
+        map.clear();
+        update_derp_map(&store, &map);
+        assert_eq!(updates.0.load(Ordering::Relaxed), 3);
     }
 }
