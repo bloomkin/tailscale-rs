@@ -1,4 +1,5 @@
 use std::{
+    ops::ControlFlow,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,8 +16,7 @@ use ts_control::DerpRegion;
 use ts_dataplane::async_tokio::{FromUnderlay, Rx, ToUnderlay, Tx};
 use ts_derp::RegionId;
 use ts_keys::NodeKeyPair;
-use ts_packet::PacketMut;
-use ts_transport::{BatchRecvIter, DynEndpoint, UnderlayTransport, UnderlayTransportId};
+use ts_transport::{BatchRecvIter, UnderlayTransport, UnderlayTransportId};
 
 use crate::{
     Task,
@@ -224,39 +224,44 @@ impl Runner {
 
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
     async fn run(&mut self) -> Result<(), ts_derp::Error> {
+        let queue = self.from_dataplane.clone();
+        let mut from_dataplane = queue.lock().await;
         loop {
-            let pending = self.wait_for_activity().await;
-            let transport = self.connect(pending).await?;
-            self.run_transport(transport).await?;
-        }
-    }
-
-    #[tracing::instrument(skip_all, level = "trace")]
-    async fn wait_for_activity(&mut self) -> Option<(DynEndpoint, Vec<PacketMut>)> {
-        tracing::trace!("waiting for packet activity or for this to become home derp");
-
-        let mut from_dataplane = self.from_dataplane.lock().await;
-
-        while !*self.home_derp_rx.borrow_and_update() {
-            tokio::select! {
-                _ = self.home_derp_rx.changed() => {
-                    tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
-                },
-
-                from_net = from_dataplane.recv() => {
-                    tracing::trace!("received packet to send");
-                    return from_net;
+            // Only a live home relay may dial without a queued packet. A closed
+            // queue stays readable forever and must never trigger a reconnect.
+            if from_dataplane.is_closed()
+                || self.to_dataplane.is_closed()
+                || self.home_derp_rx.has_changed().is_err()
+            {
+                return Ok(());
+            }
+            let pending = if *self.home_derp_rx.borrow_and_update() {
+                None
+            } else {
+                tokio::select! {
+                    _ = self.home_derp_rx.changed() => continue,
+                    packet = from_dataplane.recv() => {
+                        let Some(packet) = packet else { return Ok(()) };
+                        Some(packet)
+                    }
+                    _ = self.to_dataplane.closed() => return Ok(()),
                 }
+            };
+            let transport = self.connect(pending).await?;
+            if self
+                .run_transport(transport, &mut from_dataplane)
+                .await?
+                .is_break()
+            {
+                return Ok(());
             }
         }
-
-        None
     }
 
     #[tracing::instrument(skip_all, level = "trace")]
     async fn connect(
         &self,
-        pending: Option<(DynEndpoint, Vec<PacketMut>)>,
+        pending: Option<ToUnderlay>,
     ) -> Result<impl UnderlayTransport<Error = ts_derp::Error> + 'static, ts_derp::Error> {
         tracing::trace!("establishing derp connection");
 
@@ -274,9 +279,9 @@ impl Runner {
     async fn run_transport(
         &mut self,
         transport: impl UnderlayTransport<Error = ts_derp::Error>,
-    ) -> Result<(), ts_derp::Error> {
+        from_dataplane: &mut Rx<ToUnderlay>,
+    ) -> Result<ControlFlow<()>, ts_derp::Error> {
         let mut last_activity = Instant::now();
-        let mut from_dataplane = self.from_dataplane.lock().await;
 
         loop {
             let span = tracing::trace_span!("derp_loop");
@@ -296,7 +301,7 @@ impl Runner {
 
                         let Ok(()) = self.to_dataplane.send((self.transport_id, ep, pkts)) else {
                             tracing::error!(parent: &span, "underlay receive channel closed");
-                            break;
+                            return Ok(ControlFlow::Break(()));
                         };
                     }
                 },
@@ -306,7 +311,7 @@ impl Runner {
 
                     let Some((ep, pkts)) = from_net else {
                         tracing::warn!(parent: &span, "transport queue closed");
-                        return Ok(());
+                        return Ok(ControlFlow::Break(()));
                     };
 
                     tracing::trace!(parent: &span, ?ep, packets = pkts.len(), "packets to derp server");
@@ -317,11 +322,14 @@ impl Runner {
                 _ = option_timeout(inactivity_timeout) => {
                     if !*self.home_derp_rx.borrow_and_update() {
                         tracing::trace!(parent: &span, "timed out and not home derp, closing derp conn");
-                        return Ok(());
+                        return Ok(ControlFlow::Continue(()));
                     }
                 },
 
-                _ = self.home_derp_rx.changed() => {
+                _ = self.to_dataplane.closed() => return Ok(ControlFlow::Break(())),
+
+                changed = self.home_derp_rx.changed() => {
+                    if changed.is_err() { return Ok(ControlFlow::Break(())); }
                     tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
                 },
             }
@@ -333,5 +341,44 @@ async fn option_timeout(duration: Option<Instant>) {
     match duration {
         Some(dur) => tokio::time::sleep_until(dur.into()).await,
         None => core::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn closed_dataplane_stops_idle_and_home_relays_without_dialing() {
+        for home in [false, true] {
+            let (_home_tx, home_derp_rx) = watch::channel(home);
+            let (to_dataplane, _incoming) = mpsc::unbounded_channel();
+            let (outgoing, from_dataplane) = mpsc::unbounded_channel();
+            let mut runner = Runner {
+                region_id: RegionId(1.try_into().unwrap()),
+                region: DerpRegion {
+                    info: ts_derp::RegionInfo {
+                        name: "London".into(),
+                        code: "lhr".into(),
+                        no_measure_no_home: false,
+                    },
+                    // Any dial attempt fails immediately with NotConnected.
+                    servers: vec![],
+                },
+                transport_id: UnderlayTransportId(1),
+                home_derp_rx,
+                to_dataplane,
+                from_dataplane: Arc::new(Mutex::new(from_dataplane)),
+                keys: NodeKeyPair::random(),
+            };
+            let mut run = tokio_test::task::spawn(runner.run());
+            if !home {
+                tokio_test::assert_pending!(run.poll());
+            }
+            drop(outgoing);
+            tokio_test::assert_ready_ok!(run.poll());
+        }
     }
 }
