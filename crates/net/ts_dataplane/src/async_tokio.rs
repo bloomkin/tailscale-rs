@@ -384,8 +384,12 @@ async fn write_to_underlay(slf: &CoreState, packets: underlay_router::outbound::
     for ((tid, endpoint), packets) in packets {
         tracing::trace!(underlay_id = ?tid, ?endpoint, n_packets = packets.len(), "underlay data packets");
 
-        if let Some(queue) = slf.underlay_transports.get(&tid) {
-            queue.send((endpoint, packets)).unwrap();
+        // A route can outlive its transport during teardown. Losing that
+        // packet must not stop forwarding for every other transport.
+        if let Some(queue) = slf.underlay_transports.get(&tid)
+            && queue.send((endpoint, packets)).is_err()
+        {
+            tracing::trace!(underlay_id = ?tid, "dropping packets for closed transport");
         }
     }
 }
