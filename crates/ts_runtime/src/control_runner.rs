@@ -14,13 +14,7 @@ use ts_control::{
     client::{HttpConn, handle_ping, map_stream, send_map_request},
 };
 
-use crate::{
-    Task,
-    derp_latency::{self, DerpLatencyMeasurer},
-    direct,
-    env::Env,
-    kv,
-};
+use crate::{Task, derp_latency, direct, env::Env, kv};
 
 /// Actor responsible for maintaining the connection to control.
 ///
@@ -77,6 +71,9 @@ impl RegState {
 /// Control runner args.
 #[derive(Clone)]
 pub struct Params {
+    /// Wake the runtime's latency worker after a relay map change.
+    pub(crate) derp_changed: Arc<tokio::sync::Notify>,
+
     /// Control config.
     pub(crate) config: ts_control::Config,
 
@@ -179,10 +176,6 @@ impl kameo::Actor for ControlRunner {
         params
             .env
             .subscribe_store::<kv::DerpLatency>(&slf, KV_OWNER);
-
-        DerpLatencyMeasurer::supervise(&slf, params.env.clone())
-            .spawn()
-            .await;
 
         params.env.register(None, &slf).await?;
 
@@ -472,7 +465,11 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
         }
 
         if let Some(derp_map) = &msg.derp {
-            update_derp_map(self.params.env.kv_store(), derp_map);
+            update_derp_map(
+                self.params.env.kv_store(),
+                derp_map,
+                &self.params.derp_changed,
+            );
         }
 
         if let Err(e) = self.params.env.publish(msg).await {
@@ -497,7 +494,11 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
     }
 }
 
-fn update_derp_map(store: &kv::KvStore, derp_map: &ts_control::DerpMap) {
+fn update_derp_map(
+    store: &kv::KvStore,
+    derp_map: &ts_control::DerpMap,
+    changed: &tokio::sync::Notify,
+) {
     // Reporting latency can cause control to send the same map again. Rewriting
     // it would notify the latency measurer and start another round of probes.
     if store.DerpMap.len() == derp_map.len()
@@ -519,6 +520,7 @@ fn update_derp_map(store: &kv::KvStore, derp_map: &ts_control::DerpMap) {
         txn.DerpMap.insert(*id, region.clone());
     }
     txn.commit().unwrap();
+    changed.notify_one();
 }
 
 impl Message<direct::NewEndpoints> for ControlRunner {
@@ -596,31 +598,18 @@ impl DialerActor {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
-    use ts_kv_store::{GeneratedStore, Notifications, Notifier};
+    use tokio::{sync::Notify, time::advance};
+    use tokio_test::{assert_pending, task};
 
     use super::*;
 
-    #[derive(Debug, Default)]
-    struct MapUpdates(AtomicUsize);
-
-    impl Notifier for MapUpdates {
-        type Notification = kv::Notification;
-
-        fn notify(&self, _: Notifications<Self::Notification>) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    #[test]
-    fn repeated_derp_maps_do_not_trigger_latency_checks() {
-        let updates = Arc::new(MapUpdates::default());
-        let notifier: Arc<dyn Notifier<Notification = kv::Notification>> = updates.clone();
-        let store = kv::KvStore::from_notifier(Arc::downgrade(&notifier));
-        let subscriber = store.register_subscriber(derp_latency::KV_OWNER);
-        store.DerpMap.subscribe(subscriber).unwrap();
-
+    #[tokio::test(start_paused = true)]
+    async fn relay_scans_coalesce_changes_and_ignore_cached_maps() {
+        let changed = Arc::new(Notify::new());
+        let store = Arc::new(kv::KvStore::new());
+        let mut worker = task::spawn(derp_latency::run(store.clone(), changed.clone()));
         let id = ts_derp::RegionId(1.try_into().unwrap());
         let mut map = ts_control::DerpMap::from([(
             id,
@@ -633,16 +622,44 @@ mod tests {
                 servers: vec![],
             },
         )]);
-        update_derp_map(&store, &map);
-        update_derp_map(&store, &map);
-        assert_eq!(updates.0.load(Ordering::Relaxed), 1);
 
-        map.get_mut(&id).unwrap().info.no_measure_no_home = true;
-        update_derp_map(&store, &map);
-        assert_eq!(updates.0.load(Ordering::Relaxed), 2);
+        // An empty server list completes without network I/O. Each scan clears
+        // the seeded latency, so we can observe scans without mocking netcheck.
+        let seed = || store.DerpLatency.insert(derp_latency::KV_OWNER, id, 0.01);
+        seed();
+        update_derp_map(&store, &map, &changed);
+        assert_pending!(worker.poll());
+        tokio::task::yield_now().await;
+        assert_pending!(worker.poll());
+        assert!(store.DerpLatency.is_empty());
 
+        seed();
+        for _ in 0..100 {
+            update_derp_map(&store, &map, &changed);
+        }
+        assert_pending!(task::spawn(changed.notified()).poll());
+
+        // A burst that returns to the measured map needs no further scan.
+        let mut other = map.clone();
+        other.get_mut(&id).unwrap().info.no_measure_no_home = true;
+        update_derp_map(&store, &other, &changed);
+        update_derp_map(&store, &map, &changed);
+        advance(Duration::from_secs(60)).await;
+        assert_pending!(worker.poll());
+        assert!(!store.DerpLatency.is_empty());
+
+        update_derp_map(&store, &other, &changed);
+        assert_pending!(worker.poll());
+        assert!(store.DerpLatency.is_empty());
+
+        seed();
         map.clear();
-        update_derp_map(&store, &map);
-        assert_eq!(updates.0.load(Ordering::Relaxed), 3);
+        update_derp_map(&store, &map, &changed);
+        advance(Duration::from_secs(59)).await;
+        assert_pending!(worker.poll());
+        assert!(!store.DerpLatency.is_empty());
+        advance(Duration::from_secs(1)).await;
+        assert_pending!(worker.poll());
+        assert!(store.DerpLatency.is_empty());
     }
 }

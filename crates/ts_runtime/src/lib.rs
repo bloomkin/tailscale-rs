@@ -140,9 +140,20 @@ impl kameo::Actor for Runtime {
             .spawn()
             .await;
 
+        // A control reconnect must not start another scan of the cached map.
+        let derp_changed = Arc::new(tokio::sync::Notify::new());
+        Task::supervise_with(&slf, {
+            let store = env.kv_store().clone();
+            let changed = derp_changed.clone();
+            move || derp_latency::run(store.clone(), changed.clone())
+        })
+        .spawn()
+        .await;
+
         ControlRunner::supervise(
             &slf,
             control_runner::Params {
+                derp_changed,
                 config: config.control_config,
                 auth_key: config.auth_key,
                 env: env.clone(),
